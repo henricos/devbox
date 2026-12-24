@@ -1,100 +1,200 @@
 #!/bin/bash
+# Independent groups of checks run in parallel, each on its own container. Pass
+# --no-build to reuse an image already built with the devbox:smoke tag.
 set -eu
 
-IMAGE_TAG="devbox:smoke"
-CONTAINER_NAME="devbox-smoke-test"
-DOCKER_SOCKET="/var/run/docker.sock"
+cd "$(dirname "$0")/.."
 
-STATUS=0
+readonly IMAGE_TAG="devbox:smoke"
+readonly PREFIX="devbox-smoke-$$"
+readonly DOCKER_SOCKET="/var/run/docker.sock"
+WORK_DIR="$(mktemp -d)"
 
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 pass() { printf '  OK  %s\n' "$*"; }
-fail() { printf '  FAIL  %s\n' "$*"; STATUS=1; }
+fail() { printf '  FAIL  %s\n' "$*"; }
 
 cleanup() {
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    docker ps -aq --filter "name=^$PREFIX" | xargs -r docker rm -f >/dev/null 2>&1 || true
+    docker volume ls -q --filter "name=^$PREFIX" | xargs -r docker volume rm >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
 
-check_cmd() {
-    local desc="$1" user="$2" cmd="$3"
-    if docker exec -u "$user" "$CONTAINER_NAME" bash -lc "$cmd" >/dev/null 2>&1; then
-        pass "$desc"
+# check <description> <command...>
+check() {
+    local desc="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
+}
+
+# in_container <container> <user> <shell command>
+in_container() { docker exec -u "$2" "$1" bash -lc "$3"; }
+
+wait_for() {
+    local seconds="$1"
+    shift
+    for _ in $(seq 1 "$((seconds * 2))"); do
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+test_tools() {
+    local name="$PREFIX-tools" mounts=() gid tool
+    [ ! -S "$DOCKER_SOCKET" ] || mounts=(-v "$DOCKER_SOCKET:$DOCKER_SOCKET")
+    docker run -d --name "$name" -e DEVBOX_AUTO_UPDATE=false "${mounts[@]}" "$IMAGE_TAG" >/dev/null
+    wait_for 15 docker exec "$name" pgrep -x sshd || true
+
+    check "developer user exists with UID 1000" [ "$(docker exec "$name" id -u developer)" = "1000" ]
+    check "sshd running" docker exec "$name" pgrep -x sshd
+    for tool in "python3 --version" "git --version" "gh --version" "docker --version" "jq --version" \
+        "yq --version" "bc --version" "age --version" "sops --version" "tmux -V" "psql --version" \
+        "uv --version" "yt-dlp --version" "az version" "cloudflared --version" "excalirender --version" "npm --version" \
+        "playwright --version" "playwright-cli --version"; do
+        check "$tool" in_container "$name" developer "$tool"
+    done
+    check "node is on major 24" in_container "$name" developer '[[ "$(node --version)" == v24.* ]]'
+    check "Chromium opens a page" in_container "$name" developer \
+        'cd /tmp && PLAYWRIGHT_MCP_BROWSER=chromium playwright-cli open "data:text/html,<title>ok</title>" && playwright-cli close'
+    for tool in tmux-menu devbox-update devbox-setup devbox-check; do
+        check "$tool present and executable" docker exec "$name" test -x "/usr/local/bin/$tool"
+    done
+    check "devbox-version matches VERSION file" \
+        [ "$(docker exec "$name" cat /usr/local/bin/devbox-version)" = "$(cat VERSION)" ]
+    check "developer has passwordless sudo" in_container "$name" developer "sudo -n true"
+    check "developer has .hushlogin" in_container "$name" developer "test -f ~/.hushlogin"
+    check "no AI application preinstalled" in_container "$name" developer "! command -v claude"
+    check "auto update honours DEVBOX_AUTO_UPDATE=false" docker exec "$name" test ! -e /var/lib/devbox/update.log
+
+    docker exec -u developer "$name" bash -c 'echo x > ~/left-behind; mkdir -p ~/dir-left ~/.config/tool-left && echo x | tee ~/dir-left/f ~/.config/tool-left/f'
+    check "devbox-check lists what was added to the home" in_container "$name" developer \
+        'out="$(devbox-check)"; grep -q left-behind <<< "$out" && grep -q "\.config/tool-left" <<< "$out" && grep -q dir-left <<< "$out" && ! grep -q hushlogin <<< "$out"'
+
+    # Only meaningful when the host exposes the socket at the standard path with
+    # a non-root group (Docker Desktop hands it over as root:root, which the
+    # entrypoint deliberately leaves alone)
+    gid="$(docker exec "$name" stat -c '%g' "$DOCKER_SOCKET" 2>/dev/null || echo 0)"
+    if [ "$gid" != "0" ]; then
+        check "developer can reach mounted docker.sock" in_container "$name" developer "docker ps"
     else
-        fail "$desc"
+        log "Skipping docker.sock check (socket not mounted or owned by GID 0)"
     fi
 }
 
-log "Building local image ($IMAGE_TAG)..."
-docker build -t "$IMAGE_TAG" .
+test_ssh() {
+    local name="$PREFIX-ssh" port key="$WORK_DIR/id" first second
+    local run=(docker run -d --name "$name" -e DEVBOX_AUTO_UPDATE=false -e DEVBOX_SETUP_SCRIPT=/tmp/my-setup
+        -v "$PREFIX-keys:/etc/ssh/host_keys"
+        -p 127.0.0.1::22 "$IMAGE_TAG")
 
-log "Starting test container ($CONTAINER_NAME)..."
-cleanup
-SOCKET_MOUNT=()
-if [ -S "$DOCKER_SOCKET" ]; then
-    SOCKET_MOUNT=(-v "$DOCKER_SOCKET:$DOCKER_SOCKET")
-fi
-docker run -d --name "$CONTAINER_NAME" "${SOCKET_MOUNT[@]}" "$IMAGE_TAG" >/dev/null
+    check "image contains no SSH host key" docker run --rm --entrypoint bash "$IMAGE_TAG" -c \
+        '! find /etc/ssh -name "ssh_host_*" | grep -q .'
+    # The final filesystem hides files deleted by a later layer; the layers do not
+    check "no layer of the image contains an SSH host key" no_host_key_in_layers
 
-log "Waiting for sshd to start..."
-for _ in $(seq 1 20); do
-    if docker exec "$CONTAINER_NAME" pgrep -x sshd >/dev/null 2>&1; then
-        break
+    ssh-keygen -q -t ed25519 -N "" -f "$key"
+    start_ssh() {
+        "${run[@]}" >/dev/null
+        port="$(docker port "$name" 22/tcp | head -1 | cut -d: -f2)"
+        for user in developer root; do
+            docker exec -i "$name" bash -c "install -d -m 700 -o $user ~$user/.ssh; cat > ~$user/.ssh/authorized_keys; chown $user ~$user/.ssh/authorized_keys; chmod 600 ~$user/.ssh/authorized_keys" < "$key.pub"
+        done
+        wait_for 15 ssh_as developer true || true
+    }
+    ssh_as() {
+        local user="$1"
+        shift
+        ssh -n -i "$key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$user@127.0.0.1" "$@"
+    }
+    fingerprint() { docker exec "$name" ssh-keygen -lf /etc/ssh/host_keys/ssh_host_ed25519_key.pub; }
+
+    start_ssh
+    check "developer logs in with a key" ssh_as developer true
+    if ssh_as root true 2>/dev/null; then fail "root login refused"; else pass "root login refused"; fi
+    check "password login and X11 forwarding disabled" docker exec "$name" bash -c \
+        'c="$(sshd -T)"; grep -qx "passwordauthentication no" <<< "$c" && grep -qx "kbdinteractiveauthentication no" <<< "$c" && grep -qx "x11forwarding no" <<< "$c" && grep -qx "permitrootlogin no" <<< "$c"'
+    check "Compose variables reach SSH sessions" \
+        [ "$(ssh_as developer 'echo "$DEVBOX_SETUP_SCRIPT"')" = "/tmp/my-setup" ]
+
+    check "devbox-setup reports a missing script" in_container "$name" developer '! devbox-setup'
+    docker exec -u developer "$name" bash -c 'echo "echo ran > /tmp/setup-ran" > /tmp/my-setup'
+    check "devbox-setup runs the configured script" in_container "$name" developer \
+        'devbox-setup && grep -q ran /tmp/setup-ran && test -s /var/lib/devbox/setup-done'
+
+    docker exec -u developer "$name" bash -lc \
+        'cd /tmp && tmux new-session -d -s term-08 "printf \"\\033]0;subject of the session\\007\"; exec sleep 300"; sleep 1'
+    check "tmux-menu describes a running session" docker exec -u developer "$name" bash -lc \
+        'out="$(script -qec tmux-menu /dev/null < /dev/null)"; grep -q "sleep in /tmp" <<< "$out" && grep -q "subject of the session" <<< "$out" && grep -q "7) term-07  .available" <<< "$out"'
+
+    first="$(fingerprint)"
+    docker rm -f "$name" >/dev/null
+    start_ssh
+    second="$(fingerprint)"
+    check "host key survives a recreation" [ "$first" = "$second" ]
+    check "host key is unique per installation" [ "${first#*SHA256:}" != "$(docker run --rm --entrypoint bash "$IMAGE_TAG" -c \
+        'ssh-keygen -q -t ed25519 -N "" -f /tmp/k; ssh-keygen -lf /tmp/k.pub' | sed 's/.*SHA256://')" ]
+}
+
+no_host_key_in_layers() {
+    local layer
+    mkdir -p "$WORK_DIR/image"
+    docker save "$IMAGE_TAG" | tar -x -C "$WORK_DIR/image"
+    find "$WORK_DIR/image/blobs" -type f -size +100c | while IFS= read -r layer; do
+        if tar -tf "$layer" 2>/dev/null | grep -E '^etc/ssh/.*ssh_host_'; then echo "$layer" >> "$WORK_DIR/leaks"; fi
+    done
+    [ ! -s "$WORK_DIR/leaks" ]
+}
+
+test_update() {
+    local name="$PREFIX-update"
+    started() { docker logs "$name" 2>&1 | grep -c "updating tools in the background" || true; }
+    docker run -d --name "$name" "$IMAGE_TAG" >/dev/null
+    check "SSH is up before the update ends" wait_for 10 docker exec "$name" pgrep -x sshd
+    check "first update starts on a new container" wait_for 10 docker exec "$name" test -e /var/lib/devbox/update-running
+    check "a second update is refused while one runs" in_container "$name" developer '! devbox-update'
+    if wait_for 400 docker exec "$name" bash -c 'test -e /var/lib/devbox/updated || test -e /var/lib/devbox/update-failed'; then
+        check "first update succeeds" docker exec "$name" test -e /var/lib/devbox/updated
+    else
+        fail "first update finishes"
     fi
-    sleep 0.5
+    docker exec "$name" test -e /var/lib/devbox/updated || docker exec "$name" tail -30 /var/lib/devbox/update.log
+    check "node still on major 24 after the update" in_container "$name" developer '[[ "$(node --version)" == v24.* ]]'
+
+    docker restart -t 2 "$name" >/dev/null
+    wait_for 15 docker exec "$name" pgrep -x sshd || true
+    sleep 2
+    check "a restart does not update again" [ "$(started)" = "1" ]
+    docker rm -f "$name" >/dev/null
+    docker run -d --name "$name" "$IMAGE_TAG" >/dev/null
+    check "a recreation updates again" wait_for 15 docker exec "$name" test -e /var/lib/devbox/update-running
+}
+
+if [ "${1:-}" != "--no-build" ]; then
+    log "Building local image ($IMAGE_TAG)..."
+    docker build -t "$IMAGE_TAG" .
+fi
+
+log "Validating (tools, ssh and update groups in parallel)..."
+for group in tools ssh update; do
+    ( set +e; "test_$group" ) > "$WORK_DIR/$group.log" 2>&1 &
+done
+wait
+
+for group in tools ssh update; do
+    echo "[$group]"
+    cat "$WORK_DIR/$group.log"
 done
 
-log "Validating container runtime..."
-
-if [ "$(docker exec "$CONTAINER_NAME" id -u developer 2>/dev/null || echo '')" = "1000" ]; then
-    pass "developer user exists with UID 1000"
-else
-    fail "developer user exists with UID 1000"
-fi
-
-check_cmd "sshd running"                root "pgrep -x sshd"
-check_cmd "python3 --version"            root "python3 --version"
-check_cmd "git --version"                root "git --version"
-check_cmd "gh --version"                 root "gh --version"
-check_cmd "docker --version"             root "docker --version"
-check_cmd "jq --version"                 root "jq --version"
-check_cmd "yq --version"                 root "yq --version"
-check_cmd "bc --version"                 root "bc --version"
-check_cmd "age --version"                root "age --version"
-check_cmd "sops --version"               root "sops --version"
-check_cmd "tmux -V"                      root "tmux -V"
-check_cmd "psql --version"               root "psql --version"
-check_cmd "uv --version"                 root "uv --version"
-check_cmd "yt-dlp --version"             root "yt-dlp --version"
-check_cmd "tmux-menu present and executable" root "test -x /usr/local/bin/tmux-menu"
-
-if [ "$(docker exec "$CONTAINER_NAME" cat /usr/local/bin/devbox-version 2>/dev/null)" = "$(cat VERSION)" ]; then
-    pass "devbox-version matches VERSION file"
-else
-    fail "devbox-version matches VERSION file"
-fi
-
-check_cmd "node --version"               developer "node --version"
-check_cmd "npm --version"                developer "npm --version"
-check_cmd "playwright --version"         developer "playwright --version"
-check_cmd "developer has passwordless sudo" developer "sudo -n true"
-check_cmd "developer has .hushlogin"     developer "test -f ~/.hushlogin"
-
-# Only meaningful when the host exposes the socket at the standard path with a
-# non-root group (Docker Desktop hands it over as root:root, which the
-# entrypoint deliberately leaves alone)
-SOCKET_GID="$(docker exec "$CONTAINER_NAME" stat -c '%g' "$DOCKER_SOCKET" 2>/dev/null || echo '')"
-if [ -n "$SOCKET_GID" ] && [ "$SOCKET_GID" != "0" ]; then
-    check_cmd "developer can reach mounted docker.sock" developer "docker ps"
-else
-    log "Skipping docker.sock check (socket not mounted or owned by GID 0)"
-fi
-
-log ""
-if [ "$STATUS" -eq 0 ]; then
-    log "Smoke test: all checks passed."
-else
+echo
+# A group that died early prints few lines, so each must also show its last check
+if grep -q '^  FAIL' "$WORK_DIR"/*.log \
+    || ! grep -q 'devbox-check lists' "$WORK_DIR/tools.log" \
+    || ! grep -q 'host key is unique' "$WORK_DIR/ssh.log" \
+    || ! grep -q 'a recreation updates again' "$WORK_DIR/update.log"; then
     log "Smoke test: failed — see checks above."
+    exit 1
 fi
-
-exit "$STATUS"
+log "Smoke test: all checks passed."

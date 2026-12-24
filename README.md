@@ -31,20 +31,30 @@ See [how to run the image](docs/how-to-run.md) for what needs to be prepared bef
 |---|---|
 | Shell and system | bash, tmux, htop, nano, sudo |
 | Version control | git, gh (GitHub CLI) |
-| Node.js | nvm (Node 22 LTS) |
+| Node.js | nvm (Node 24 LTS) |
 | Python | python3, pip, venv, uv |
 | Database | psql (Postgres client) |
 | Data tools | jq, yq, bc |
 | Secrets | age, sops |
 | Containers | docker CLI |
-| Media | yt-dlp |
-| Browser automation | playwright |
+| Cloud | az (Azure CLI), cloudflared |
+| Media | yt-dlp, excalirender |
+| Browser automation | playwright, playwright-cli |
 
-The container runs as a non-root user (`developer`, UID 1000) with passwordless `sudo` — this is a single-user personal workstation, so there is no multi-tenant boundary to protect behind a password prompt — and exposes port 22 internally, with the external mapping defined in Compose. **No AI application comes pre-installed in the image**: installing and logging in to tools like Claude Code is left to whoever runs the container, done manually after the first boot.
+The container runs as a non-root user (`developer`, UID 1000) with passwordless `sudo` — this is a single-user personal workstation, so there is no multi-tenant boundary to protect behind a password prompt — and exposes port 22 internally, with the external mapping defined in Compose. **No AI application comes pre-installed in the image**: installing and logging in to tools like Claude Code is left to whoever runs the container, done manually or by opting in through `DEVBOX_EXTRAS` (see [how to run the image](docs/how-to-run.md)).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `devbox-update` | Updates the tools in place. Runs by itself once per container, in the background, right after a recreation; after that, only when you call it |
+| `devbox-check` | Lists what a recreation would discard. Run it before updating the image |
+| `devbox-setup` | Runs your own setup script, set in `DEVBOX_SETUP_SCRIPT` |
+| `tmux-menu` | Shown on SSH login: 8 persistent sessions and what is running in each one |
 
 ## Configuration
 
-The container is stateless by design — the image can be updated at any time without data loss. All persistent state (SSH keys, your repositories, and optionally the state of any AI tool you install manually) lives in volumes on the host. Before starting the container for the first time, these directories need to be prepared with the correct permissions, especially `.ssh`, which the SSH daemon refuses if permissions are too open.
+The container is stateless by design: the image can be updated at any time, and everything outside the volumes is discarded. All persistent state (SSH keys, the server identity, your repositories, `~/persist`, and optionally the state of any AI tool you install) lives in volumes on the host. Before starting the container for the first time, these directories need to be prepared with the correct permissions, especially `.ssh`, which the SSH daemon refuses if permissions are too open.
 
 See [how to run the image](docs/how-to-run.md) for the full list of volumes and what needs to be prepared.
 

@@ -2,11 +2,17 @@
 set -u
 
 readonly SESSION_PREFIX="term"
-readonly SESSION_LIMIT=5
+readonly SESSION_LIMIT=8
 readonly VERSION_FILE="/usr/local/bin/devbox-version"
+readonly STATE_DIR="/var/lib/devbox"
+
+if [ -z "${DEVBOX_SETUP_SCRIPT:-}" ] && [ -r /etc/devbox.env ]; then
+    . /etc/devbox.env
+fi
 
 print_title() {
-    local version="$(cat "$VERSION_FILE" 2>/dev/null || echo '?')"
+    local version
+    version="$(cat "$VERSION_FILE" 2>/dev/null || echo '?')"
 
     echo "--- Devbox v${version} ---"
 }
@@ -16,7 +22,24 @@ session_name() {
 }
 
 session_exists() {
-    tmux has-session -t "$1" 2>/dev/null
+    tmux has-session -t "=$1" 2>/dev/null
+}
+
+setup_pending() {
+    [ -n "${DEVBOX_SETUP_SCRIPT:-}" ] && [ ! -e "$STATE_DIR/setup-done" ]
+}
+
+print_notices() {
+    if [ -e "$STATE_DIR/update-running" ]; then
+        echo "Tools: updating in the background (tail -f $STATE_DIR/update.log)"
+    elif [ -e "$STATE_DIR/update-failed" ]; then
+        echo "Tools: last update FAILED: $(cat "$STATE_DIR/update-failed") (run devbox-update)"
+    elif [ -e "$STATE_DIR/updated" ]; then
+        echo "Tools: updated on $(cat "$STATE_DIR/updated")"
+    fi
+    if setup_pending; then
+        echo "Setup: pending, choose s to run it"
+    fi
 }
 
 first_available_choice() {
@@ -34,6 +57,61 @@ first_available_choice() {
     echo "1"
 }
 
+elapsed() {
+    local seconds="$1"
+
+    if [ "$seconds" -lt 60 ]; then
+        echo "now"
+    elif [ "$seconds" -lt 3600 ]; then
+        echo "$((seconds / 60))m ago"
+    elif [ "$seconds" -lt 86400 ]; then
+        echo "$((seconds / 3600))h ago"
+    else
+        echo "$((seconds / 86400))d ago"
+    fi
+}
+
+shorten() {
+    local text="$1" limit="$2"
+
+    if [ "${#text}" -gt "$limit" ]; then
+        echo "${text:0:limit-3}..."
+    else
+        echo "$text"
+    fi
+}
+
+# What the session's active pane is doing. The pane title is whatever the running
+# program sets for the terminal: Claude Code, for one, puts the conversation's
+# subject there. It is program-controlled text, hence the control-character strip.
+print_session() {
+    local number="$1" session="$2"
+    local details attached activity windows command path title branch state
+
+    details="$(tmux display-message -p -t "=$session:" \
+        '#{session_attached}|#{session_activity}|#{session_windows}|#{pane_current_command}|#{pane_current_path}|#{pane_title}' \
+        2>/dev/null | tr -d '[:cntrl:]')"
+    IFS='|' read -r attached activity windows command path title <<< "$details"
+
+    state="detached"
+    [ "${attached:-0}" = "0" ] || state="attached"
+    [ "${windows:-1}" = "1" ] || state="$state, $windows windows"
+    printf '%s) %s  [%s, %s]\n' "$number" "$session" "$state" \
+        "$(elapsed "$(($(date +%s) - ${activity:-0}))")"
+
+    branch="$(timeout 1 git -C "$path" branch --show-current 2>/dev/null)"
+    printf '     %s in %s%s\n' "${command:-?}" "${path/#$HOME/\~}" "${branch:+ ($branch)}"
+
+    # A shell keeps the title of the program that ran before it, and the default
+    # title is just the host name
+    case "$command" in
+        bash | sh) return ;;
+    esac
+    if [ -n "$title" ] && [ "$title" != "$(hostname)" ]; then
+        printf '     "%s"\n' "$(shorten "$title" 70)"
+    fi
+}
+
 open_session() {
     local choice="$1"
     exec tmux new-session -A -s "$(session_name "$choice")"
@@ -48,6 +126,7 @@ while true; do
 
     echo
     print_title
+    print_notices
     echo
     echo "Persistent devbox sessions"
     echo
@@ -55,28 +134,25 @@ while true; do
     for i in $(seq 1 "$SESSION_LIMIT"); do
         session="$(session_name "$i")"
         if session_exists "$session"; then
-            status="[in use]"
+            print_session "$i" "$session"
         else
-            status="[available]"
+            printf '%s) %s  [available]\n' "$i" "$session"
         fi
-
-        printf "%s) %s  %s\n" "$i" "$session" "$status"
     done
 
     echo
-    read -r -p "Choose a session [1-5] or press Enter to use the first available: " choice
+    read -r -p "Choose a session [1-$SESSION_LIMIT] or press Enter to use the first available: " choice || exit 0
 
     if [ -z "$choice" ]; then
         choice="$default_choice"
     fi
 
-    case "$choice" in
-        1|2|3|4|5)
-            open_session "$choice"
-            ;;
-        *)
-            echo
-            echo "Invalid option. Choose 1, 2, 3, 4 or 5."
-            ;;
-    esac
+    if [ "$choice" = "s" ] && setup_pending; then
+        devbox-setup
+    elif [[ "$choice" =~ ^[0-9]$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$SESSION_LIMIT" ]; then
+        open_session "$choice"
+    else
+        echo
+        echo "Invalid option. Choose a number from 1 to $SESSION_LIMIT."
+    fi
 done

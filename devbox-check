@@ -1,0 +1,77 @@
+#!/bin/bash
+# devbox-check — list what a container recreation would discard: anything added
+# since the image was built that does not live in a volume. Read-only.
+set -u
+
+readonly MANIFEST_DIR="/usr/local/share/devbox"
+readonly HOME_DIR="/home/developer"
+# Rebuilt on demand by the tools that own them
+readonly DISPOSABLE=" .cache .npm .nvm .bash_history .sudo_as_admin_successful .lesshst .wget-hsts "
+# Shared parents: listing them whole would hide what is inside
+readonly EXPAND=" .config .local .local/share .local/bin .local/lib .local/state "
+
+# Top-level entries of a directory that are neither mount points nor part of the
+# image; mounts are compared by path because a bind mount can share the device
+new_entries() {
+    local dir="$1" manifest="$2" path
+    find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | sort | while IFS= read -r path; do
+        mountpoint -q "$path" 2>/dev/null && continue
+        if grep -qxF -- "$path" "$manifest"; then
+            # Shipped by the image: only matters when something was added inside
+            # or, for a file, when its content changed
+            [ -n "$(find "$path" -xdev -type f -newer "$MANIFEST_DIR/home.list" -print -quit 2>/dev/null)" ] || continue
+        fi
+        if [[ "$EXPAND" == *" ${path#"$HOME_DIR/"} "* ]] && [ -d "$path" ]; then
+            new_entries "$path" "$manifest"
+            continue
+        fi
+        printf '%s\n' "$path"
+    done
+}
+
+print_entry() {
+    local size
+    size="$(du -xsh -- "$1" 2>/dev/null | cut -f1)"
+    printf '  %7s  %s\n' "${size:-?}" "${1/#$HOME_DIR/\~}"
+}
+
+disposable=()
+echo "Home, outside every volume (lost on recreate):"
+found=0
+while IFS= read -r path; do
+    if [[ "$DISPOSABLE" == *" ${path##*/} "* ]]; then
+        disposable+=("${path##*/}")
+        continue
+    fi
+    print_entry "$path"
+    found=1
+done < <(new_entries "$HOME_DIR" "$MANIFEST_DIR/home.list")
+[ "$found" -eq 1 ] || echo "  nothing"
+[ "${#disposable[@]}" -eq 0 ] || echo "  (caches and history, not listed: ${disposable[*]})"
+
+echo
+echo "Temporary files in /tmp (lost on recreate):"
+count="$(find /tmp -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
+echo "  $count entries, $(du -xsh /tmp 2>/dev/null | cut -f1)"
+documents="$(find /tmp -xdev -maxdepth 5 -name node_modules -prune -o -type f \
+    \( -iname '*.xlsx' -o -iname '*.docx' -o -iname '*.pptx' -o -iname '*.pdf' -o -iname '*.xmind' -o -iname '*.zip' \) -print 2>/dev/null)"
+if [ -n "$documents" ]; then
+    echo "  documents and archives among them:"
+    head -30 <<< "$documents" | sed 's/^/    /'
+    total="$(wc -l <<< "$documents")"
+    [ "$total" -le 30 ] || echo "    ... and $((total - 30)) more"
+fi
+
+echo
+echo "apt packages installed by hand:"
+packages="$(comm -13 "$MANIFEST_DIR/apt.list" <(apt-mark showmanual | LC_ALL=C sort))"
+if [ -n "$packages" ]; then
+    printf '%s\n' "$packages" | sed 's/^/  /'
+else
+    echo "  none"
+fi
+
+echo
+echo "Running tmux sessions (ended by a recreate):"
+sessions="$(tmux list-sessions -F '  #{session_name}' 2>/dev/null)"
+echo "${sessions:-  none}"

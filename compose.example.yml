@@ -9,8 +9,14 @@ services:
       - /opt/devbox/.ssh:/home/developer/.ssh
       # Your code repositories
       - /home/user/projects:/home/developer/github
+      # Server identity (SSH host keys), generated on first start. Without it, SSH clients report a
+      # changed host key every time the container is recreated.
+      - /opt/devbox/ssh-host-keys:/etc/ssh/host_keys
 
       # Optional
+      # Anything of yours that must survive an image update and has no other volume. The rest of the
+      # home directory is discarded when the container is recreated (see devbox-check).
+      - /opt/devbox/persist:/home/developer/persist
       # AI tool state — e.g. Claude Code writes session, config, memory and logs to ~/.claude at
       # runtime. Mount it to persist that state across container recreations. Add similar mounts for
       # other AI tools you install manually (e.g. ~/.codex, ~/.cursor).
@@ -19,6 +25,13 @@ services:
       # the host). Keep commented unless you explicitly need the agent to build or run containers.
       # Note: paths in docker run -v are resolved on the HOST, not inside the container.
       # - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # Update the image's tools once, in the background, when the container is created
+      DEVBOX_AUTO_UPDATE: "true"
+      # Tools installed at runtime because the image does not ship them (known: claude-code, stealth)
+      # DEVBOX_EXTRAS: claude-code,stealth
+      # Your own setup script, run by the devbox-setup command (absolute path inside the container)
+      # DEVBOX_SETUP_SCRIPT: /home/developer/github/dotfiles/setup.sh
     ports:
       - "2222:22"
     restart: unless-stopped

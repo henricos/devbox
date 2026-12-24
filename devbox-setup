@@ -1,0 +1,34 @@
+#!/bin/bash
+# devbox-setup — run the operator's own setup script, named by
+# DEVBOX_SETUP_SCRIPT. The image knows nothing about what that script does; it
+# never runs by itself.
+set -eu
+
+readonly STATE_DIR="/var/lib/devbox"
+
+if [ -z "${DEVBOX_SETUP_SCRIPT:-}" ] && [ -r /etc/devbox.env ]; then
+    . /etc/devbox.env
+fi
+script="${DEVBOX_SETUP_SCRIPT:-}"
+
+if [ -z "$script" ]; then
+    echo "devbox-setup: DEVBOX_SETUP_SCRIPT is not set in the container's environment." >&2
+    exit 1
+fi
+if [ ! -f "$script" ]; then
+    echo "devbox-setup: $script does not exist. Is its volume mounted and the repository cloned?" >&2
+    exit 1
+fi
+if [ "$(id -un)" != "developer" ]; then
+    echo "devbox-setup: run it as developer, without sudo." >&2
+    exit 1
+fi
+
+if bash "$script" "$@"; then
+    date '+%Y-%m-%d %H:%M' > "$STATE_DIR/setup-done"
+    echo "devbox-setup: done. Open a new session to load the environment."
+else
+    status=$?
+    echo "devbox-setup: $script failed (exit $status)" >&2
+    exit "$status"
+fi

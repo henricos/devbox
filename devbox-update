@@ -1,0 +1,223 @@
+#!/bin/bash
+# devbox-update — update the image's tools in place, without a new image.
+#
+#   devbox-update                 update everything and record the result
+#   devbox-update <component...>  update only the given components
+#
+# The Dockerfile installs these tools through this same script, so there is a
+# single definition of how each one is fetched and verified. Changes live in the
+# container's writable layer: they survive a restart, not a recreation.
+set -euo pipefail
+
+readonly SELF="$(readlink -f "$0")"
+readonly STATE_DIR="/var/lib/devbox"
+readonly DEV_USER="developer"
+readonly DEV_HOME="/home/$DEV_USER"
+readonly NODE_MAJOR="24"
+# npm and stealth packages are only installed once published for this many days, which gives
+# a hijacked release time to be noticed and pulled
+readonly MIN_AGE_DAYS="3"
+# Pinned on purpose: projects match this version, so it only changes here
+readonly EXCALIRENDER_VERSION="v1.10.5"
+readonly EXCALIRENDER_SHA256="4cc291bfb2cb6fb826e78693a73b3411e19b81616c8441825cc6745cd0f0d0e7"
+readonly COMPONENTS=(system yq sops python excalirender node extras)
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo -n "$@"; fi
+}
+
+as_dev() {
+    if [ "$(id -un)" = "$DEV_USER" ]; then
+        "$@"
+    else
+        runuser -u "$DEV_USER" -- env HOME="$DEV_HOME" "$@"
+    fi
+}
+
+fetch() { curl -fsSL --retry 3 --connect-timeout 20 "$@"; }
+
+# Resolve the tag behind a repository's /releases/latest redirect
+latest_tag() {
+    local url
+    url="$(curl -fsS --retry 3 --connect-timeout 20 -o /dev/null -w '%{redirect_url}' \
+        "https://github.com/$1/releases/latest")"
+    [[ "$url" == */tag/* ]] || { echo "could not resolve the latest release of $1" >&2; return 1; }
+    echo "${url##*/tag/}"
+}
+
+# Verify a downloaded binary against its published SHA-256, then install it
+install_verified() {
+    local file="$1" expected="$2" name="$3"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "no valid SHA-256 published for $name" >&2; return 1; }
+    echo "$expected  $file" | sha256sum --check --quiet -
+    as_root install -o root -g root -m 0755 "$file" "/usr/local/bin/$name"
+}
+
+update_system() {
+    local apt=(as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    # Recover from an earlier run interrupted halfway
+    as_root env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+    "${apt[@]}" update
+    "${apt[@]}" -y upgrade
+    "${apt[@]}" clean
+}
+
+update_yq() {
+    local tag sum base
+    tag="$(latest_tag mikefarah/yq)"
+    base="https://github.com/mikefarah/yq/releases/download/$tag"
+    fetch -o "$WORK_DIR/yq" "$base/yq_linux_amd64"
+    sum="$(fetch "$base/checksums-bsd" | sed -n 's/^SHA256 (yq_linux_amd64) = //p')"
+    install_verified "$WORK_DIR/yq" "$sum" yq
+}
+
+update_sops() {
+    local tag sum base
+    tag="$(latest_tag getsops/sops)"
+    base="https://github.com/getsops/sops/releases/download/$tag"
+    fetch -o "$WORK_DIR/sops" "$base/sops-$tag.linux.amd64"
+    sum="$(fetch "$base/sops-$tag.checksums.txt" | awk -v f="sops-$tag.linux.amd64" '$2 == f {print $1}')"
+    install_verified "$WORK_DIR/sops" "$sum" sops
+}
+
+# --break-system-packages is required on Ubuntu 24.04 (PEP 668)
+update_python() {
+    as_root env PIP_ROOT_USER_ACTION=ignore pip3 install --no-cache-dir --upgrade \
+        --break-system-packages uv yt-dlp
+}
+
+# Excalidraw renderer. Bundles its own libraries, hence a directory of its own
+update_excalirender() {
+    local archive="$WORK_DIR/excalirender.tar.gz" target=/usr/local/lib/excalirender
+    if [ -x "$target/bin/excalirender" ] \
+        && [ "v$("$target/bin/excalirender" --version)" = "$EXCALIRENDER_VERSION" ]; then
+        echo "excalirender $EXCALIRENDER_VERSION already installed"
+        return 0
+    fi
+    fetch -o "$archive" "https://github.com/JonRC/excalirender/releases/download/$EXCALIRENDER_VERSION/excalirender-linux-x64.tar.gz"
+    echo "$EXCALIRENDER_SHA256  $archive" | sha256sum --check --quiet -
+    tar -xzf "$archive" --no-same-owner -C "$WORK_DIR"
+    as_root rm -rf "$target"
+    as_root cp -r --no-preserve=ownership "$WORK_DIR/excalirender" "$target"
+    as_root ln -sf "$target/bin/excalirender" /usr/local/bin/excalirender
+}
+
+# Stays on NODE_MAJOR: a new major can break native modules, so it only changes
+# through a new image. nvm.sh is not compatible with `set -eu`.
+update_node() {
+    as_dev env NODE_MAJOR="$NODE_MAJOR" MIN_AGE_DAYS="$MIN_AGE_DAYS" bash -c '
+        export NVM_DIR="$HOME/.nvm"
+        . "$NVM_DIR/nvm.sh" --no-use &&
+        nvm install "$NODE_MAJOR" &&
+        nvm alias default "$NODE_MAJOR" &&
+        npm install -g --min-release-age="$MIN_AGE_DAYS" playwright@latest @playwright/cli@latest &&
+        playwright install --with-deps chromium &&
+        playwright-cli install-browser chromium'
+}
+
+install_claude_code() {
+    if as_dev test -x "$DEV_HOME/.local/bin/claude"; then
+        as_dev "$DEV_HOME/.local/bin/claude" update
+    else
+        fetch -o "$WORK_DIR/claude-install.sh" https://claude.ai/install.sh \
+            && as_dev bash "$WORK_DIR/claude-install.sh"
+    fi
+}
+
+# Camoufox and Patchright, browsers for sites that refuse a plain headless one.
+# Rebuilt on every update, so it never depends on a Python that is gone; browser
+# profiles kept next to the environment are not touched.
+install_stealth() {
+    as_dev env MIN_AGE_DAYS="$MIN_AGE_DAYS" bash -c '
+        set -euo pipefail
+        dir="$HOME/.local/share/stealth"
+        mkdir -p "$dir"
+        uv venv --quiet --clear --python /usr/bin/python3 "$dir/.venv"
+        uv pip install --quiet --python "$dir/.venv/bin/python" \
+            --exclude-newer "$(date -u -d "$MIN_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)" \
+            "camoufox[geoip]" patchright
+        "$dir/.venv/bin/python" -m camoufox fetch
+        "$dir/.venv/bin/python" -m patchright install chromium'
+}
+
+# Opt-in tools the public image does not ship, selected through DEVBOX_EXTRAS
+update_extras() {
+    local extra failed=0
+    for extra in ${DEVBOX_EXTRAS//,/ }; do
+        case "$extra" in
+            claude-code) echo "--> $extra"; install_claude_code || failed=1 ;;
+            stealth) echo "--> $extra"; install_stealth || failed=1 ;;
+            *)
+                echo "unknown entry in DEVBOX_EXTRAS: $extra (known: claude-code, stealth)" >&2
+                failed=1
+                ;;
+        esac
+    done
+    return "$failed"
+}
+
+is_component() {
+    local c
+    for c in "${COMPONENTS[@]}"; do [ "$c" = "$1" ] && return 0; done
+    return 1
+}
+
+run_component() {
+    WORK_DIR="$(mktemp -d)"
+    trap 'rm -rf "$WORK_DIR"' EXIT
+    chmod 755 "$WORK_DIR"
+    echo "==> $1"
+    "update_$1"
+}
+
+run_all() {
+    local component failed=()
+    exec 9>"$STATE_DIR/update.lock"
+    if ! flock -n 9; then
+        echo "devbox-update: another update is already running (see $STATE_DIR/update.log)" >&2
+        exit 1
+    fi
+    touch "$STATE_DIR/update-running"
+    trap 'rm -f "$STATE_DIR/update-running"' EXIT
+
+    # One process per component, so a failure never stops the others. The lock is
+    # not inherited: a daemon started by a component must not keep it held.
+    for component in "${COMPONENTS[@]}"; do
+        bash "$SELF" "$component" 9>&- || failed+=("$component")
+    done
+
+    if [ "${#failed[@]}" -gt 0 ]; then
+        echo "${failed[*]}" > "$STATE_DIR/update-failed"
+        echo "devbox-update: failed: ${failed[*]}" >&2
+        exit 1
+    fi
+    rm -f "$STATE_DIR/update-failed"
+    # Lives outside every volume on purpose: absent means a new container
+    date '+%Y-%m-%d %H:%M' > "$STATE_DIR/updated"
+    echo "devbox-update: done"
+}
+
+# Settings from Compose, for sessions that did not inherit them
+if [ -z "${DEVBOX_EXTRAS+x}" ] && [ -r /etc/devbox.env ]; then
+    . /etc/devbox.env
+fi
+DEVBOX_EXTRAS="${DEVBOX_EXTRAS:-}"
+
+case "${1:-}" in
+    "") run_all ;;
+    -h | --help)
+        echo "usage: devbox-update [component...]"
+        echo "components: ${COMPONENTS[*]}"
+        ;;
+    *)
+        for component in "$@"; do
+            is_component "$component" || { echo "unknown component: $component (known: ${COMPONENTS[*]})" >&2; exit 2; }
+        done
+        if [ "$#" -eq 1 ]; then
+            run_component "$1"
+        else
+            for component in "$@"; do bash "$SELF" "$component"; done
+        fi
+        ;;
+esac

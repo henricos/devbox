@@ -8,10 +8,20 @@ High-level guidance on what needs to be prepared to start the container. `compos
 |---|---|---|
 | `.ssh` → `/home/developer/.ssh` | yes | A single directory for two purposes: inbound SSH (`authorized_keys`) and outbound SSH (own key for GitHub: `id_github` + `config`). Must be owned by UID 1000 with strict permissions (directory `700`, files `600`) — sshd refuses the connection if they are more open than that. |
 | `github` → `/home/developer/github` | yes | Your code repositories. |
-| `.claude` → `/home/developer/.claude` | optional | AI tool state (session, config, memory, logs) written at runtime by Claude Code. Mount it so this state survives container recreations instead of resetting each time. Add similar mounts for other AI tools you install manually. |
+| `ssh-host-keys` → `/etc/ssh/host_keys` | yes | The server's SSH identity. The image ships no host key; the entrypoint generates them on the first start and keeps them here. Without this volume the container still works, but SSH clients report a changed host key after every recreation. |
+| `persist` → `/home/developer/persist` | recommended | Anything of yours that must survive an image update and has no other volume. The directory must be owned by UID 1000. |
+| `.claude` → `/home/developer/.claude` | optional | AI tool state (session, config, memory, logs) written at runtime by Claude Code. Its `~/.claude.json` lives outside this directory and is reset on a recreation, so project trust and first-run prompts come back. Mount it so this state survives container recreations instead of resetting each time. Add similar mounts for other AI tools you install manually. |
 | `docker.sock` → `/var/run/docker.sock` | optional | Access to the host's Docker daemon, equivalent to root on the machine. Only mount it if you need the container to build or run containers. On startup, the entrypoint reads the socket's GID and adds `developer` to a group with that GID (creating `docker-host` if none exists), so `docker` works without `sudo`. If the socket is owned by GID 0, it is left alone and `sudo docker` is required. |
 
-No environment variable is required.
+## Environment variables
+
+None is required. They are made available to every SSH session as well.
+
+| Variable | Description |
+|---|---|
+| `DEVBOX_AUTO_UPDATE` | `true` (default) runs `devbox-update` once, in the background, when the container is created. Any other value turns it off. |
+| `DEVBOX_EXTRAS` | Comma-separated tools that `devbox-update` installs and keeps updated although the image does not ship them. Known values: `claude-code` and `stealth` (Camoufox and Patchright, in `~/.local/share/stealth/.venv`; a large download of browsers). |
+| `DEVBOX_SETUP_SCRIPT` | Absolute path, inside the container, of your own setup script. It must live in a volume, such as a repository in `~/github`. Compose does not expand `~`. |
 
 ## Preparing the `.ssh` volume (first access)
 
@@ -45,7 +55,24 @@ docker compose up -d
 ssh -p 2222 developer@<host>         # or configure a Host in your ~/.ssh/config
 ```
 
-On login, the container offers a picker for up to 5 persistent tmux sessions (`term-01`..`term-05`).
+On login, the container offers a picker for up to 8 persistent tmux sessions (`term-01`..`term-08`). For each running session it shows whether a client is attached, the time since the last activity, the program and folder of the active pane, the git branch, and the terminal title set by the program. Claude Code writes the subject of the conversation to that title.
+
+## Keeping the tools up to date
+
+`devbox-update` updates the system packages, yq, sops, uv, yt-dlp, Node (within its major version), Playwright and the entries of `DEVBOX_EXTRAS`. excalirender is pinned to one version, because projects depend on it. It can also update only some of them (`devbox-update --help`).
+
+- **On a recreation** it runs by itself, in the background, after SSH is up. The log is at `/var/lib/devbox/update.log`, and the session picker shows the result. If it fails, it is tried again on the next start, until it succeeds once.
+- **On a restart** it does not run. After the first success, it only runs when you call it.
+- Updates live inside the container: they survive a restart, but a recreation goes back to the versions of the image, which is why it runs again.
+- An updated `sshd` only takes effect after the container restarts.
+
+Downloads are verified: apt packages by the signature of their repository, yq, sops and excalirender by SHA-256, and npm and stealth packages are only installed 3 days after being published.
+
+## Updating the image
+
+1. `devbox-check` lists what would be lost: files in the home outside every volume, `/tmp`, packages installed by hand and running tmux sessions. Move what matters to `~/persist`.
+2. Pull the new image and recreate the container.
+3. Connect, and run `devbox-setup` if you use a setup script (the picker reminds you with `s`).
 
 ## Basic verification
 
@@ -56,4 +83,4 @@ On login, the container offers a picker for up to 5 persistent tmux sessions (`t
 
 ## AI tools
 
-None come pre-installed. Install them manually after the first access.
+None come pre-installed. Install them manually after the first access, or list the supported ones in `DEVBOX_EXTRAS`.

@@ -4,6 +4,8 @@ set -eu
 readonly DOCKER_SOCKET="/var/run/docker.sock"
 readonly DEV_USER="developer"
 readonly FALLBACK_GROUP="docker-host"
+readonly HOST_KEY_DIR="/etc/ssh/host_keys"
+readonly STATE_DIR="/var/lib/devbox"
 
 # The mounted socket belongs to the host's docker group, whose GID differs per
 # host and is only known at runtime. sshd rebuilds each session's groups from
@@ -30,7 +32,67 @@ grant_docker_socket_access() {
     echo "devbox-entrypoint: granted $DEV_USER access to $DOCKER_SOCKET via group $group (GID $gid)" >&2
 }
 
+# Compose variables only reach sshd itself, not the sessions it opens. PAM loads
+# /etc/environment for every session, and /etc/devbox.env serves the devbox-*
+# commands. Rewritten on every start, so a changed value replaces the old one.
+export_session_environment() {
+    local name value
+    sed -i '/^# devbox begin$/,/^# devbox end$/d' /etc/environment
+    : > /etc/devbox.env
+    {
+        echo "# devbox begin"
+        for name in "${!DEVBOX_@}"; do
+            value="${!name:-}"
+            [ -n "$value" ] || continue
+            if [[ "$value" == *[$'\n"\\']* ]]; then
+                echo "devbox-entrypoint: ignoring $name: quotes, backslashes and line breaks are not supported" >&2
+                continue
+            fi
+            printf '%s="%s"\n' "$name" "$value"
+            printf 'export %s=%q\n' "$name" "$value" >> /etc/devbox.env
+        done
+        echo "# devbox end"
+    } >> /etc/environment
+}
+
+# The image ships no host key: one baked into a public image would let anyone
+# impersonate every container started from it. They are created on first start
+# and kept in the volume mounted at HOST_KEY_DIR.
+ensure_host_keys() {
+    local type key
+    mkdir -p "$HOST_KEY_DIR"
+    if ! mountpoint -q "$HOST_KEY_DIR"; then
+        echo "devbox-entrypoint: $HOST_KEY_DIR is not a volume; the server identity will change when the container is recreated" >&2
+    fi
+    for type in ed25519 rsa; do
+        key="$HOST_KEY_DIR/ssh_host_${type}_key"
+        if [ ! -s "$key" ]; then
+            rm -f "$key" "$key.pub"
+            ssh-keygen -q -t "$type" -N "" -C "devbox" -f "$key"
+            echo "devbox-entrypoint: generated $type host key $(ssh-keygen -lf "$key.pub" | cut -d' ' -f2)" >&2
+        fi
+        chown root:root "$key"
+        chmod 600 "$key"
+    done
+}
+
+# Once per container: the marker written by devbox-update is outside every
+# volume, so it is missing after a recreation and present after a restart. Runs
+# in the background, so a slow or broken update never blocks SSH access.
+start_first_update() {
+    # Left behind if the container stopped in the middle of an update
+    rm -f "$STATE_DIR/update-running"
+    [ "${DEVBOX_AUTO_UPDATE:-true}" = "true" ] || return 0
+    [ ! -e "$STATE_DIR/updated" ] || return 0
+    echo "devbox-entrypoint: new container, updating tools in the background (log: $STATE_DIR/update.log)" >&2
+    runuser -u "$DEV_USER" -- env HOME="/home/$DEV_USER" USER="$DEV_USER" \
+        setsid devbox-update > "$STATE_DIR/update.log" 2>&1 < /dev/null &
+}
+
+export_session_environment
+ensure_host_keys
 grant_docker_socket_access
+start_first_update
 
 # -e sends sshd's log output to stderr instead of syslog, so `docker logs`
 # actually shows auth failures — there is no syslog daemon in this image.

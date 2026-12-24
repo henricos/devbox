@@ -1,7 +1,10 @@
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG IMAGE_VERSION=dev
 ARG BUILD_DATE
+
+# A failed download must fail the build, including on the left side of a pipe
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=pt_BR.UTF-8 \
@@ -10,57 +13,48 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PWTEST_CLI_HEADLESS=1
 
 # BUILD_DATE changes on every release, invalidating this layer and — through
-# Docker's layer cache cascade — every layer that follows (yq, uv/yt-dlp,
-# Docker CLI, gh, nvm/npm), so every release rebuilds these tools from
-# scratch instead of reusing stale @latest versions from the Buildx/GHA cache.
-RUN echo "cache-bust: ${BUILD_DATE}"
+# Docker's layer cache cascade — every layer that follows, so every release
+# rebuilds the tools from scratch instead of reusing stale @latest versions
+# from the Buildx/GHA cache.
+RUN echo "cache-bust: ${BUILD_DATE:-}"
 
-# System packages — changes rarely, kept first for cache efficiency
-RUN apt-get update && apt-get install -y \
+# System packages — upgraded first, since the base image lags behind the
+# security updates. openssh-server generates host keys on install: they are
+# removed in this same layer, because a private key in any layer of a public
+# image is readable by anyone. The entrypoint creates them at runtime.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y \
     curl wget git ca-certificates gnupg \
     openssh-server \
     python3 python3-pip python3-venv \
     postgresql-client \
     tmux htop nano jq bc age sudo build-essential \
     locales \
+    libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 fonts-liberation xvfb \
+    && rm -f /etc/ssh/ssh_host_* \
     && locale-gen pt_BR.UTF-8 \
     && update-locale LANG=pt_BR.UTF-8 LC_ALL=pt_BR.UTF-8 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# yq — YAML processor
-RUN wget -qO /usr/local/bin/yq \
-    https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 \
-    && chmod +x /usr/local/bin/yq
-
-# sops — not in the Ubuntu apt repos; resolve the latest release (the .deb
-# filename embeds the version, unlike yq, so it can't use a /latest/download
-# URL directly) and install it
-RUN SOPS_VERSION="$(curl -sIL https://github.com/getsops/sops/releases/latest \
-        | grep -i '^location' | grep -oP '/tag/v\K[0-9.]+' | tr -d '\r')" \
-    && curl -sL -o /tmp/sops.deb \
-    "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops_${SOPS_VERSION}_amd64.deb" \
-    && dpkg -i /tmp/sops.deb && rm -f /tmp/sops.deb
-
-# uv + yt-dlp via pip (--break-system-packages required on Ubuntu 24.04 / PEP 668)
-RUN pip3 install uv yt-dlp --break-system-packages
-
-# Docker CLI — connects to host daemon via socket volume mount
-RUN curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
-    | gpg --dearmor -o /usr/share/keyrings/docker.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/docker.gpg] \
-    https://download.docker.com/linux/ubuntu noble stable" \
-    > /etc/apt/sources.list.d/docker.list \
-    && apt-get update && apt-get install -y docker-ce-cli \
+# Vendor apt repositories: Docker CLI (connects to the host daemon via socket
+# volume mount), gh, Azure CLI and cloudflared
+RUN keyrings=/usr/share/keyrings \
+    && curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o "$keyrings/docker.gpg" \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$keyrings/githubcli.gpg" \
+    && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o "$keyrings/microsoft.gpg" \
+    && curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o "$keyrings/cloudflare.gpg" \
+    && chmod 644 "$keyrings"/{docker,githubcli,microsoft,cloudflare}.gpg \
+    && add_repo() { echo "deb [arch=amd64 signed-by=$keyrings/$1.gpg] $2" > "/etc/apt/sources.list.d/$1.list"; } \
+    && add_repo docker "https://download.docker.com/linux/ubuntu noble stable" \
+    && add_repo githubcli "https://cli.github.com/packages stable main" \
+    && add_repo microsoft "https://packages.microsoft.com/repos/azure-cli/ noble main" \
+    && add_repo cloudflare "https://pkg.cloudflare.com/cloudflared any main" \
+    && apt-get update && apt-get install -y docker-ce-cli gh azure-cli cloudflared \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# gh CLI
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    | dd of=/usr/share/keyrings/githubcli.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli.gpg] \
-    https://cli.github.com/packages stable main" \
-    > /etc/apt/sources.list.d/github-cli.list \
-    && apt-get update && apt-get install -y gh \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+# yq, sops, uv, yt-dlp and excalirender — through the same script that updates them in a
+# running container
+COPY --chmod=755 devbox-update /usr/local/bin/devbox-update
+RUN devbox-update yq sops python excalirender
 
 # Non-root user — rename the ubuntu user (UID 1000) to developer, a neutral name
 # not tied to any specific AI tool, since none is preinstalled in this image
@@ -83,41 +77,40 @@ RUN touch /home/developer/.hushlogin \
 USER developer
 WORKDIR /home/developer
 
-RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.4/install.sh | bash \
-    && . $NVM_DIR/nvm.sh \
-    && nvm install 22 \
-    && nvm alias default 22 \
-    && npm install -g playwright@latest \
-    && playwright install chromium
+# nvm — the tag is checked against its known commit, since a tag can be moved
+RUN git -c advice.detachedHead=false clone --quiet --depth 1 --branch v0.42.0 \
+        https://github.com/nvm-sh/nvm.git "$NVM_DIR" \
+    && test "$(git -C "$NVM_DIR" rev-parse HEAD)" = 2c3c81460220c3164d991cfcd68f130dc85e25e2 \
+    && devbox-update node \
+    && sudo rm -rf /var/lib/apt/lists/*
 
-# Make nvm available in login shells; SSH sessions load .profile
-RUN echo 'export NVM_DIR="/home/developer/.nvm"' >> /home/developer/.profile \
-    && echo '. "$NVM_DIR/nvm.sh"' >> /home/developer/.profile
-
-# Show the persistent tmux session picker on SSH login
-RUN echo 'if [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ]; then exec tmux-menu; fi' \
-    >> /home/developer/.profile
+# Make nvm available in login shells (.profile, loaded by SSH sessions) and in
+# interactive ones (.bashrc), then show the persistent tmux session picker on
+# SSH login
+RUN for file in .profile .bashrc; do \
+        printf '\nexport NVM_DIR="$HOME/.nvm"\n[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n' >> "$file"; \
+    done \
+    && echo 'if [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ]; then exec tmux-menu; fi' >> .profile
 
 # SSH configuration requires root
 USER root
-COPY tmux-menu /usr/local/bin/tmux-menu
-COPY devbox-entrypoint /usr/local/bin/devbox-entrypoint
-COPY VERSION /usr/local/bin/devbox-version
-RUN chmod +x /usr/local/bin/tmux-menu /usr/local/bin/devbox-entrypoint
-RUN . /home/developer/.nvm/nvm.sh \
-    && playwright install-deps chromium \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /var/run/sshd \
-    && sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config \
-    && sed -i 's/#PubkeyAuthentication yes/PubkeyAuthentication yes/' /etc/ssh/sshd_config \
-    && mkdir -p /home/developer/.ssh \
-    && chmod 700 /home/developer/.ssh \
-    && chown developer:developer /home/developer/.ssh
+COPY --chmod=644 sshd-devbox.conf /etc/ssh/sshd_config.d/10-devbox.conf
+COPY --chmod=755 tmux-menu devbox-entrypoint devbox-setup devbox-check /usr/local/bin/
+COPY --chmod=644 VERSION /usr/local/bin/devbox-version
+RUN mkdir -p /var/run/sshd /usr/local/share/devbox \
+    && install -d -m 700 -o root -g root /etc/ssh/host_keys \
+    && install -d -m 700 -o developer -g developer /home/developer/.ssh /home/developer/persist \
+    && install -d -m 755 -o developer -g developer /var/lib/devbox
+
+# What the image ships, so devbox-check can tell what was added later
+RUN apt-mark showmanual | LC_ALL=C sort > /usr/local/share/devbox/apt.list \
+    && find /home/developer -mindepth 1 -maxdepth 1 > /usr/local/share/devbox/home.list
 
 LABEL org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.source="https://github.com/henricos/devbox"
 
 EXPOSE 22
-# Grants developer access to a mounted docker.sock, then execs sshd
+# Creates the SSH host keys, grants developer access to a mounted docker.sock and
+# starts the first tool update, then execs sshd
 ENTRYPOINT ["/usr/local/bin/devbox-entrypoint"]

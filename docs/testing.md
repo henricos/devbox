@@ -4,18 +4,13 @@ This repository has no application code: the artifact is the Docker image itself
 
 ## Smoke test (`test/smoke.sh`)
 
-Builds the image locally (tag `devbox:smoke`, without publishing), starts a container from it and validates, via `docker exec`:
+Builds the image locally (tag `devbox:smoke`, without publishing; `--no-build` reuses it) and validates it in three groups that run in parallel, each on its own container:
 
-- the non-root user (`developer`) exists and has UID 1000, is not root;
-- `sshd` is running;
-- the expected tools are present and respond to `--version` (or equivalent): `node`, `npm`, `python3`, `git`, `gh`, `docker`, `jq`, `yq`, `bc`, `age`, `sops`, `tmux`, `uv`, `yt-dlp`, `psql`, `playwright`;
-- the `tmux-menu` script is present and executable at `/usr/local/bin`;
-- `/usr/local/bin/devbox-version` matches the project's `VERSION` file;
-- `developer` has passwordless `sudo` (checked with `sudo -n true`);
-- `developer` has a `.hushlogin` file, suppressing the "Last login" line on SSH connect;
-- `developer` can run `docker ps` against the host's `docker.sock`, which the smoke test mounts when the host exposes it at `/var/run/docker.sock`. The check is skipped when the socket is absent or owned by GID 0 (e.g. Docker Desktop).
+- **tools**: the `developer` user (UID 1000, passwordless `sudo`, `.hushlogin`), every tool listed in the README answering to its version command, Node on the expected major, Chromium opening a page, the `devbox-*` commands, `devbox-version` matching `VERSION`, no AI application preinstalled, `devbox-check` reporting added files, and access to the host's `docker.sock` (skipped when the socket is absent or owned by GID 0, e.g. Docker Desktop);
+- **ssh**: no SSH host key in the image nor in any of its layers, login with a key as `developer`, root login refused, password login and X11 forwarding disabled, Compose variables reaching the session, `devbox-setup`, the session description in `tmux-menu`, and the host key surviving a recreation while being unique per installation;
+- **update**: the first update running on a new container without delaying SSH, refusing a second concurrent run, not running again on a restart, and running again on a recreation. This group downloads real updates and needs internet access.
 
-At the end, the container is torn down and removed, whether or not the result was published.
+At the end, containers and volumes are removed, whatever the result.
 
 ## When to run it
 
@@ -23,4 +18,4 @@ Running `bash test/smoke.sh` is a mandatory precondition of the local gate of th
 
 ## Out of scope
 
-The smoke test does not validate volumes, persistence across restarts, or the login of tools installed manually post-boot.
+The smoke test does not validate the other volumes, `DEVBOX_EXTRAS`, or the login of tools installed after the first boot.
