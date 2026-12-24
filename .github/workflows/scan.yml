@@ -1,0 +1,41 @@
+name: Vulnerability scan
+
+# Scans the published image and fails when a fix is available, which means it is
+# time to publish a new one.
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scope: os
+            severity: HIGH,CRITICAL
+          # Tools bundle their own dependencies, and even their latest releases
+          # carry HIGH findings that only the vendor can fix
+          - scope: library
+            severity: CRITICAL
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan ${{ matrix.scope }} packages
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: ghcr.io/${{ github.repository_owner }}/devbox:latest
+          scanners: vuln
+          vuln-type: ${{ matrix.scope }}
+          severity: ${{ matrix.severity }}
+          ignore-unfixed: true
+          ignore-policy: .github/trivy-ignore.rego
+          exit-code: "1"
+          timeout: 20m

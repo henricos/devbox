@@ -19,3 +19,7 @@ Running `bash test/smoke.sh` is a mandatory precondition of the local gate of th
 ## Out of scope
 
 The smoke test does not validate the other volumes, `DEVBOX_EXTRAS`, or the login of tools installed after the first boot.
+
+## Weekly vulnerability scan
+
+The `Vulnerability scan` workflow (`.github/workflows/scan.yml`) scans the published `latest` image every Monday and can be started by hand. It fails when a fix is available for a high or critical vulnerability in the system packages, or for a critical one in the other tools, which means it is time to publish a new image. High findings in the tools are left out because they sit in dependencies bundled by the vendors, present even in their latest releases. Kernel headers (`linux-libc-dev`) are ignored through `.github/trivy-ignore.rego`: they are not executed, and the container uses the host's kernel.
