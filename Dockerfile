@@ -30,6 +30,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y \
     tmux htop nano jq bc age sudo build-essential \
     locales \
     libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 fonts-liberation xvfb \
+    && apt-get install -y --no-install-recommends ffmpeg \
     && rm -f /etc/ssh/ssh_host_* \
     && locale-gen pt_BR.UTF-8 \
     && update-locale LANG=pt_BR.UTF-8 LC_ALL=pt_BR.UTF-8 \

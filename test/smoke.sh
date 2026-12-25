@@ -51,11 +51,13 @@ test_tools() {
     check "sshd running" docker exec "$name" pgrep -x sshd
     for tool in "python3 --version" "git --version" "gh --version" "docker --version" "jq --version" \
         "yq --version" "bc --version" "age --version" "sops --version" "tmux -V" "psql --version" \
-        "uv --version" "yt-dlp --version" "az version" "cloudflared --version" "excalirender --version" "npm --version" \
+        "uv --version" "yt-dlp --version" "ffmpeg -version" "ffprobe -version" "az version" "cloudflared --version" "excalirender --version" "npm --version" \
         "playwright --version" "playwright-cli --version"; do
         check "$tool" in_container "$name" developer "$tool"
     done
     check "node is on major 24" in_container "$name" developer '[[ "$(node --version)" == v24.* ]]'
+    check "ffmpeg encodes H.264 video and AAC audio" in_container "$name" developer \
+        'cd /tmp && ffmpeg -v error -y -f lavfi -i testsrc=d=1 -f lavfi -i sine=d=1 -c:v libx264 -c:a aac clip.mp4 && ffprobe -v error clip.mp4 && rm clip.mp4'
     check "Chromium opens a page" in_container "$name" developer \
         'cd /tmp && PLAYWRIGHT_MCP_BROWSER=chromium playwright-cli open "data:text/html,<title>ok</title>" && playwright-cli close'
     for tool in tmux-menu devbox-update devbox-setup devbox-check; do
