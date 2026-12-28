@@ -45,7 +45,7 @@ print_notices() {
         echo "${DIM}Tools updated on $(cat "$STATE_DIR/updated")${RESET}"
     fi
     if setup_pending; then
-        echo "${YELLOW}Setup pending, choose s to run it${RESET}"
+        echo "${YELLOW}Setup pending: type s and press Enter to restore your personal config${RESET}"
     fi
 }
 
@@ -181,6 +181,8 @@ fi
 
 while true; do
     default_choice="$(first_available_choice)"
+    setup_hint=""
+    if setup_pending; then setup_hint=", s for setup"; fi
 
     echo
     print_title
@@ -188,7 +190,7 @@ while true; do
     echo
     print_sessions
     echo
-    read -r -p "Session [1-$SESSION_LIMIT], Enter for $default_choice: " choice || exit 0
+    read -r -p "Session [1-$SESSION_LIMIT]$setup_hint, Enter for $default_choice: " choice || exit 0
 
     if [ -z "$choice" ]; then
         choice="$default_choice"
@@ -200,6 +202,6 @@ while true; do
         open_session "$choice"
     else
         echo
-        echo "Invalid option. Choose a number from 1 to $SESSION_LIMIT."
+        echo "Invalid option. Choose a number from 1 to $SESSION_LIMIT$setup_hint."
     fi
 done
