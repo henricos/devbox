@@ -10,11 +10,18 @@ if [ -z "${DEVBOX_SETUP_SCRIPT:-}" ] && [ -r /etc/devbox.env ]; then
     . /etc/devbox.env
 fi
 
-print_title() {
-    local version
-    version="$(cat "$VERSION_FILE" 2>/dev/null || echo '?')"
+# Color only when the terminal says it supports it: ssh forwards TERM, and tput looks
+# it up in the terminfo database, so an unknown or dumb terminal gets plain text.
+# Color is never the only carrier of an information.
+BOLD="" DIM="" CYAN="" GREEN="" YELLOW="" RESET=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "$(tput colors 2>/dev/null || echo 0)" -ge 8 ]; then
+    BOLD="$(tput bold)" DIM="$(tput dim)" RESET="$(tput sgr0)"
+    CYAN="$(tput setaf 6)" GREEN="$(tput setaf 2)" YELLOW="$(tput setaf 3)"
+fi
+readonly BOLD DIM CYAN GREEN YELLOW RESET
 
-    echo "--- Devbox v${version} ---"
+print_title() {
+    echo "${BOLD}Devbox v$(cat "$VERSION_FILE" 2>/dev/null || echo '?')${RESET}"
 }
 
 session_name() {
@@ -31,14 +38,14 @@ setup_pending() {
 
 print_notices() {
     if [ -e "$STATE_DIR/update-running" ]; then
-        echo "Tools: updating in the background (tail -f $STATE_DIR/update.log)"
+        echo "${YELLOW}Tools updating in the background (tail -f $STATE_DIR/update.log)${RESET}"
     elif [ -e "$STATE_DIR/update-failed" ]; then
-        echo "Tools: last update FAILED: $(cat "$STATE_DIR/update-failed") (run devbox-update)"
+        echo "${YELLOW}Tools update FAILED: $(cat "$STATE_DIR/update-failed") (run devbox-update)${RESET}"
     elif [ -e "$STATE_DIR/updated" ]; then
-        echo "Tools: updated on $(cat "$STATE_DIR/updated")"
+        echo "${DIM}Tools updated on $(cat "$STATE_DIR/updated")${RESET}"
     fi
     if setup_pending; then
-        echo "Setup: pending, choose s to run it"
+        echo "${YELLOW}Setup pending, choose s to run it${RESET}"
     fi
 }
 
@@ -63,53 +70,104 @@ elapsed() {
     if [ "$seconds" -lt 60 ]; then
         echo "now"
     elif [ "$seconds" -lt 3600 ]; then
-        echo "$((seconds / 60))m ago"
+        echo "$((seconds / 60))m"
     elif [ "$seconds" -lt 86400 ]; then
-        echo "$((seconds / 3600))h ago"
+        echo "$((seconds / 3600))h"
     else
-        echo "$((seconds / 86400))d ago"
+        echo "$((seconds / 86400))d"
     fi
 }
 
-shorten() {
-    local text="$1" limit="$2"
+# Cut or pad a text to an exact width. printf pads by bytes, which misaligns accents
+fit() {
+    local text="$1" width="$2" spaces
 
-    if [ "${#text}" -gt "$limit" ]; then
-        echo "${text:0:limit-3}..."
-    else
-        echo "$text"
+    if [ "${#text}" -gt "$width" ]; then
+        if [ "$width" -gt 3 ]; then text="${text:0:width-3}..."; else text="${text:0:width}"; fi
     fi
+    printf -v spaces '%*s' "$((width - ${#text}))" ''
+    printf '%s%s' "$text" "$spaces"
 }
 
-# What the session's active pane is doing. The pane title is whatever the running
-# program sets for the terminal: Claude Code, for one, puts the conversation's
-# subject there. It is program-controlled text, hence the control-character strip.
-print_session() {
-    local number="$1" session="$2"
-    local details attached activity windows command path title branch state
+# Sets a variable to the larger of its value and a text's length, up to a limit
+widen() {
+    local -n width_ref="$1"
 
-    details="$(tmux display-message -p -t "=$session:" \
-        '#{session_attached}|#{session_activity}|#{session_windows}|#{pane_current_command}|#{pane_current_path}|#{pane_title}' \
-        2>/dev/null | tr -d '[:cntrl:]')"
-    IFS='|' read -r attached activity windows command path title <<< "$details"
+    [ "${#2}" -le "$width_ref" ] || width_ref="${#2}"
+    [ "$width_ref" -le "$3" ] || width_ref="$3"
+}
 
-    state="detached"
-    [ "${attached:-0}" = "0" ] || state="attached"
-    [ "${windows:-1}" = "1" ] || state="$state, $windows windows"
-    printf '%s) %s  [%s, %s]\n' "$number" "$session" "$state" \
-        "$(elapsed "$(($(date +%s) - ${activity:-0}))")"
+# One line per session: folder, program, git branch and time since the last activity.
+# The terminal title is added only when it says more than the folder: Claude Code, for
+# one, sets it to the subject of the conversation. It is program-controlled text, hence
+# the control-character strip.
+print_sessions() {
+    local folders=() commands=() notes=() ages=() marks=()
+    local i session details attached activity windows command path title branch note
+    local columns folder_width=0 command_width=0 note_width=0 room any_attached=0
 
-    branch="$(timeout 1 git -C "$path" branch --show-current 2>/dev/null)"
-    printf '     %s in %s%s\n' "${command:-?}" "${path/#$HOME/\~}" "${branch:+ ($branch)}"
+    for i in $(seq 1 "$SESSION_LIMIT"); do
+        session="$(session_name "$i")"
+        session_exists "$session" || continue
+        details="$(tmux display-message -p -t "=$session:" \
+            '#{session_attached}|#{session_activity}|#{session_windows}|#{pane_current_command}|#{pane_current_path}|#{pane_title}' \
+            2>/dev/null | tr -d '[:cntrl:]')"
+        IFS='|' read -r attached activity windows command path title <<< "$details"
 
-    # A shell keeps the title of the program that ran before it, and the default
-    # title is just the host name
-    case "$command" in
-        bash | sh) return ;;
-    esac
-    if [ -n "$title" ] && [ "$title" != "$(hostname)" ]; then
-        printf '     "%s"\n' "$(shorten "$title" 70)"
+        folders[i]="${path##*/}"
+        [ "$path" != "$HOME" ] || folders[i]="~"
+        [ -n "${folders[i]}" ] || folders[i]="/"
+        commands[i]="${command:-?}"
+        ages[i]="$(elapsed "$(($(date +%s) - ${activity:-0}))")"
+        marks[i]=" "
+        if [ "${attached:-0}" != "0" ]; then marks[i]="*"; any_attached=1; fi
+
+        branch="$(timeout 1 git -C "$path" branch --show-current 2>/dev/null)"
+        note="$branch"
+        # Drop the status symbol programs put before the title
+        title="${title#"${title%%[[:alnum:]]*}"}"
+        # A shell keeps the title of the program that ran before it, and the default
+        # title is just the host name
+        case "$command" in bash | sh) title="" ;; esac
+        if [ -n "$title" ] && [ "$title" != "$(hostname)" ] && [ "$title" != "${folders[i]}" ]; then
+            note="${note:+$note - }$title"
+        fi
+        [ "${windows:-1}" = "1" ] || note="${note:+$note - }$windows windows"
+        notes[i]="$note"
+
+        widen folder_width "${folders[i]}" 28
+        widen command_width "${commands[i]}" 12
+        widen note_width "$note" 80
+    done
+
+    # Never wrap: on a narrow screen the note shrinks and goes away first, then the
+    # program, then the folder is cut. The fixed part is the number, mark, age and gaps
+    columns="$(stty size 2>/dev/null | cut -d' ' -f2)"
+    [ "${columns:-0}" -gt 0 ] || columns=80
+    room=$((columns - 13 - folder_width - 2 - command_width))
+    if [ "$room" -lt 0 ]; then
+        command_width=0
+        room=$((columns - 13 - folder_width))
+        [ "$room" -ge 0 ] || folder_width=$((columns > 18 ? columns - 13 : 5))
+        note_width=0
+    elif [ "$room" -lt 10 ]; then
+        note_width=0
+    elif [ "$note_width" -gt "$((room - 2))" ]; then
+        note_width=$((room - 2))
     fi
+
+    for i in $(seq 1 "$SESSION_LIMIT"); do
+        if [ -z "${folders[i]:-}" ]; then
+            printf '  %s%s   free%s\n' "$DIM" "$i" "$RESET"
+            continue
+        fi
+        printf '  %s%s%s %s%s%s ' "$BOLD" "$i" "$RESET" "$GREEN" "${marks[i]}" "$RESET"
+        printf '%s%s%s' "$BOLD$CYAN" "$(fit "${folders[i]}" "$folder_width")" "$RESET"
+        [ "$command_width" -eq 0 ] || printf '  %s' "$(fit "${commands[i]}" "$command_width")"
+        [ "$note_width" -eq 0 ] || printf '  %s' "$(fit "${notes[i]}" "$note_width")"
+        printf '  %s%s%s\n' "$DIM" "${ages[i]}" "$RESET"
+    done
+    [ "$any_attached" -eq 0 ] || printf '\n  %s*%s open in another terminal\n' "$GREEN" "$RESET"
 }
 
 open_session() {
@@ -128,20 +186,9 @@ while true; do
     print_title
     print_notices
     echo
-    echo "Persistent devbox sessions"
+    print_sessions
     echo
-
-    for i in $(seq 1 "$SESSION_LIMIT"); do
-        session="$(session_name "$i")"
-        if session_exists "$session"; then
-            print_session "$i" "$session"
-        else
-            printf '%s) %s  [available]\n' "$i" "$session"
-        fi
-    done
-
-    echo
-    read -r -p "Choose a session [1-$SESSION_LIMIT] or press Enter to use the first available: " choice || exit 0
+    read -r -p "Session [1-$SESSION_LIMIT], Enter for $default_choice: " choice || exit 0
 
     if [ -z "$choice" ]; then
         choice="$default_choice"

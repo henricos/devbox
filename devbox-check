@@ -35,6 +35,18 @@ print_entry() {
     printf '  %7s  %s\n' "${size:-?}" "${1/#$HOME_DIR/\~}"
 }
 
+# A clone in /tmp may be the only copy left, so say where it came from and what was
+# never pushed. Credentials that may be embedded in the URL are not printed.
+print_repository() {
+    local git=(git -c core.fsmonitor=false -C "$1") origin unpushed notes
+    origin="$("${git[@]}" remote get-url origin 2>/dev/null | sed -E 's#^([a-z+]+://)[^/@]*@#\1#')"
+    notes="${origin:-no remote}"
+    unpushed="$("${git[@]}" log --branches --not --remotes --oneline 2>/dev/null | wc -l)"
+    [ "$unpushed" -eq 0 ] || notes="$notes, $unpushed unpushed commits"
+    [ -z "$("${git[@]}" status --porcelain 2>/dev/null | head -1)" ] || notes="$notes, uncommitted changes"
+    echo "    $1 ($notes)"
+}
+
 disposable=()
 echo "Home, outside every volume (lost on recreate):"
 found=0
@@ -62,9 +74,17 @@ if [ -n "$documents" ]; then
     [ "$total" -le 30 ] || echo "    ... and $((total - 30)) more"
 fi
 
+repositories="$(find /tmp -xdev -maxdepth 8 -name node_modules -prune -o -name .git -prune -print 2>/dev/null)"
+if [ -n "$repositories" ]; then
+    echo "  git repositories among them:"
+    head -30 <<< "$repositories" | while IFS= read -r path; do print_repository "${path%/.git}"; done
+    total="$(wc -l <<< "$repositories")"
+    [ "$total" -le 30 ] || echo "    ... and $((total - 30)) more"
+fi
+
 echo
 echo "apt packages installed by hand:"
-packages="$(comm -13 "$MANIFEST_DIR/apt.list" <(apt-mark showmanual | LC_ALL=C sort))"
+packages="$(LC_ALL=C comm -13 "$MANIFEST_DIR/apt.list" <(apt-mark showmanual | LC_ALL=C sort))"
 if [ -n "$packages" ]; then
     printf '%s\n' "$packages" | sed 's/^/  /'
 else

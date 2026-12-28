@@ -55,7 +55,15 @@ docker compose up -d
 ssh -p 2222 developer@<host>         # or configure a Host in your ~/.ssh/config
 ```
 
-On login, the container offers a picker for up to 8 persistent tmux sessions (`term-01`..`term-08`). For each running session it shows whether a client is attached, the time since the last activity, the program and folder of the active pane, the git branch, and the terminal title set by the program. Claude Code writes the subject of the conversation to that title.
+On login, the container offers a picker for up to 8 persistent tmux sessions (`term-01`..`term-08`), one line each:
+
+```
+  1 * my-api        claude  feat/login - Fix the token refresh  now
+  2   my-site       bash    main                                3d
+  3   free
+```
+
+The columns are the folder, the running program, the git branch and the time since the last activity. The terminal title is added after the branch only when it differs from the folder; Claude Code, for one, writes the subject of the conversation there. `*` marks a session open in another terminal. On a narrow screen the less important columns are cut first, so a line never wraps. Color is used only when the terminal type sent by the SSH client supports it, and `NO_COLOR=1` turns it off.
 
 ## Keeping the tools up to date
 
@@ -70,7 +78,7 @@ Downloads are verified: apt packages by the signature of their repository, yq, s
 
 ## Updating the image
 
-1. `devbox-check` lists what would be lost: files in the home outside every volume, `/tmp`, packages installed by hand and running tmux sessions. Move what matters to `~/persist`.
+1. `devbox-check` lists what would be lost: files in the home outside every volume, `/tmp` (pointing out documents and git repositories), packages installed by hand and running tmux sessions. Move what matters to `~/persist`.
 2. Pull the new image and recreate the container.
 3. Connect, and run `devbox-setup` if you use a setup script (the picker reminds you with `s`).
 

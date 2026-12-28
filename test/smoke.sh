@@ -74,6 +74,12 @@ test_tools() {
     check "devbox-check lists what was added to the home" in_container "$name" developer \
         'out="$(devbox-check)"; grep -q left-behind <<< "$out" && grep -q "\.config/tool-left" <<< "$out" && grep -q dir-left <<< "$out" && ! grep -q hushlogin <<< "$out"'
 
+    docker exec -u developer "$name" bash -c 'git init -q /tmp/a/b/clone && cd /tmp/a/b/clone && git remote add origin https://user:secret@example.com/x.git && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t && touch new'
+    check "devbox-check runs without warnings" in_container "$name" developer \
+        '[ -z "$(devbox-check 2>&1 >/dev/null)" ]'
+    check "devbox-check lists git repositories in /tmp" in_container "$name" developer \
+        'devbox-check | grep -qF "/tmp/a/b/clone (https://example.com/x.git, 1 unpushed commits, uncommitted changes)"'
+
     # Only meaningful when the host exposes the socket at the standard path with
     # a non-root group (Docker Desktop hands it over as root:root, which the
     # entrypoint deliberately leaves alone)
@@ -128,8 +134,12 @@ test_ssh() {
 
     docker exec -u developer "$name" bash -lc \
         'cd /tmp && tmux new-session -d -s term-08 "printf \"\\033]0;subject of the session\\007\"; exec sleep 300"; sleep 1'
-    check "tmux-menu describes a running session" docker exec -u developer "$name" bash -lc \
-        'out="$(script -qec tmux-menu /dev/null < /dev/null)"; grep -q "sleep in /tmp" <<< "$out" && grep -q "subject of the session" <<< "$out" && grep -q "7) term-07  .available" <<< "$out"'
+    check "tmux-menu describes a running session in one line" docker exec -u developer "$name" bash -lc \
+        'out="$(TERM=dumb script -qec tmux-menu /dev/null < /dev/null)"; grep -Eq "^  8   tmp +sleep +subject of the session +now" <<< "$out" && grep -Eq "^  7   free" <<< "$out"'
+    check "tmux-menu uses color only when the terminal supports it" docker exec -u developer "$name" bash -lc \
+        'menu() { TERM="$1" script -qec tmux-menu /dev/null < /dev/null; }; menu xterm-256color | grep -qP "\x1b" && ! menu dumb | grep -qP "\x1b" && ! menu no-such-terminal | grep -qP "\x1b"'
+    check "tmux-menu never wraps on a narrow terminal" docker exec -u developer "$name" bash -lc \
+        'out="$(TERM=dumb script -qec "stty cols 40; tmux-menu" /dev/null < /dev/null | grep "^  [1-8] " | tr -d "\r")"; [ -n "$out" ] && ! grep -Eq ".{41}" <<< "$out"'
 
     first="$(fingerprint)"
     docker rm -f "$name" >/dev/null
